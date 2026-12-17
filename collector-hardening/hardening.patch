@@ -1,0 +1,412 @@
+--- a/collector.py
++++ b/collector.py
+@@ -128,9 +128,26 @@
+         raise ValueError("not a decimal: %r" % (s,))
+     if not d.is_finite():
+         raise ValueError("non-finite: %r" % (s,))
++    if d.copy_abs() > MAX_ABS_USD:  # prior fix: absurd magnitude (e.g. "1e400") is refused, never stored as a huge int
++        raise ValueError("ERR_OUT_OF_RANGE: absurd magnitude: %r" % (s,))
+     return int((d * 1000000).to_integral_value(ROUND_HALF_EVEN))
+ 
+ 
++# prior fix (2026-12-16): price fields must be finite, > 0 and below MAX_PRICE_USD. A violation raises,
++# so write_row records an error row (ok=False, error_class "parse"); a bad price is never written as a healthy row.
++MAX_PRICE_USD = Decimal(10_000_000)      # no asset this collector reads (BTC, 0-1 outcome prices) is near $10M
++MAX_ABS_USD = Decimal(10) ** 12          # any decimal field (sizes, volumes) above $1e12 is treated as corrupt
++
++
++def to_price_micro(s):
++    v = to_micro(s)
++    if v <= 0:
++        raise ValueError("ERR_OUT_OF_RANGE: price must be > 0: %r" % (s,))
++    if v > int(MAX_PRICE_USD) * 1000000:
++        raise ValueError("ERR_OUT_OF_RANGE: absurd price above %s USD: %r" % (MAX_PRICE_USD, s))
++    return v
++
++
+ def iso_to_ms(s):
+     m = re.match(r"^(\d{4})-(\d\d)-(\d\d)[T ](\d\d):(\d\d):(\d\d)(?:\.(\d+))?(Z|[+-]\d\d(?::?\d\d)?)?$", s)
+     if not m:
+@@ -431,17 +448,66 @@
+ PING_POOL = PingPool()
+ 
+ # ---------------------------------------------------------------- parsers (bytes -> ints)
++# hardening (2026-12-16): COL-P15 / COL-P19. A violation raises, so write_row records an error row.
++PROB_SOURCES = ("polymarket_gamma", "polymarket_gamma_refetch", "polymarket_clob_book")  # 0-1 outcome prices
++# probability-valued fields only; gamma final_price_micro / price_to_beat_micro are BTC prices, not probabilities
++PROB_KEYS = ("bestBid_micro", "bestAsk_micro", "lastTradePrice_micro", "best_bid_micro", "best_ask_micro", "mid_micro")
++PROB_MAX_MICRO = 1_000_000          # outcome / CLOB prices are probabilities: valid range [0, 1]
++FUTURE_SKEW_MS = 5 * 60 * 1000      # venue event time may lead the local clock by at most 5 minutes
++
++
++def check_prob_micro(v, name):
++    if v is None:
++        return v
++    if type(v) is not int or v < 0 or v > PROB_MAX_MICRO:
++        raise ValueError("ERR_OUT_OF_RANGE: %s=%r outside [0, 1]" % (name, v))
++    return v
++
++
++def check_not_future(ts_ms, ref_ms, name):
++    if type(ts_ms) is int and type(ref_ms) is int and ts_ms > ref_ms + FUTURE_SKEW_MS:
++        raise ValueError("ERR_OUT_OF_RANGE: %s=%d is %d ms in the future (max lead %d ms)"
++                         % (name, ts_ms, ts_ms - ref_ms, FUTURE_SKEW_MS))
++    return ts_ms
++
++
++def check_book(bid, ask):
++    if type(bid) is int and type(ask) is int and bid > ask:
++        raise ValueError("ERR_CROSSED_BOOK: bid %d > ask %d" % (bid, ask))
++
++
++def sanity_check(src, f, parsed):
++    """Post-parse fail-closed checks (COL-P15 future venue time, COL-P19 crossed book, [0,1] outcome prices)."""
++    if not isinstance(parsed, dict):
++        return
++    ref = f.recv_ms if type(f.recv_ms) is int and f.recv_ms > 10 ** 12 else int(time.time() * 1000)
++    for k in ("exch_time_ms", "exch_ts_ms", "book_ts_ms"):
++        if k in parsed:
++            check_not_future(parsed[k], ref, k)
++    for b, a in (("bid_micro", "ask_micro"), ("best_bid_micro", "best_ask_micro"), ("bestBid_micro", "bestAsk_micro")):
++        if b in parsed and a in parsed:
++            check_book(parsed[b], parsed[a])
++    if src in PROB_SOURCES:
++        for k, v in parsed.items():
++            if k == "outcome_prices_micro" and isinstance(v, list):
++                for i, x in enumerate(v):
++                    check_prob_micro(x, "%s[%d]" % (k, i))
++            elif k in PROB_KEYS:
++                check_prob_micro(v, k)
++
++
+ def _flag(out, name):
+     out.setdefault("_flags", []).append(name)
+ 
+ 
+ def p_coinbase_ticker(f, j):
+-    out = {"price_micro": to_micro(j["price"]), "trade_id": int(j["trade_id"]),
++    out = {"price_micro": to_price_micro(j["price"]), "trade_id": int(j["trade_id"]),
+            "exch_time_ms": iso_to_ms(j["time"])}
+     raw = {"price": str(j["price"]), "size": str(j.get("size"))}
+     for k in ("bid", "ask"):
+         if j.get(k) not in (None, ""):
+-            out[k + "_micro"] = to_micro(j[k]); raw[k] = str(j[k])
++            out[k + "_micro"] = to_price_micro(j[k]); raw[k] = str(j[k])
++    check_book(out.get("bid_micro"), out.get("ask_micro"))  # COL-P19
+     return out, raw
+ 
+ 
+@@ -449,7 +515,7 @@
+     # [time_s, low, high, open, close, volume]
+     cs, raw = [], []
+     for c in j:
+-        cs.append([int(c[0]), to_micro(c[1]), to_micro(c[2]), to_micro(c[3]), to_micro(c[4])])
++        cs.append([int(c[0]), to_price_micro(c[1]), to_price_micro(c[2]), to_price_micro(c[3]), to_price_micro(c[4])])
+         raw.append(str(c[5]))
+     out = {"candles_t_low_high_open_close_micro": cs, "n": len(cs)}
+     win = f.extra.get("win")
+@@ -463,7 +529,7 @@
+     B = f.extra["boundary"]
+     for c in j:
+         if int(c[0]) == B - 60:
+-            lo, hi, op, cl = (to_micro(c[i]) for i in (1, 2, 3, 4))
++            lo, hi, op, cl = (to_price_micro(c[i]) for i in (1, 2, 3, 4))
+             return ({"boundary_ms": B * 1000, "candle_t": B - 60, "open_micro": op, "high_micro": hi,
+                      "low_micro": lo, "close_micro": cl, "ohlc4_micro": (op + hi + lo + cl) // 4,
+                      "approx": "ohlc4 of the 1m candle [B-60,B); not a TWAP"}, {"volume_btc": str(c[5])})
+@@ -474,8 +540,8 @@
+     if j.get("error"):
+         raise ValueError("kraken error %s" % j["error"])
+     k, v = next(iter(j["result"].items()))
+-    return ({"pair_key": k, "ask_micro": to_micro(v["a"][0]), "bid_micro": to_micro(v["b"][0]),
+-             "last_micro": to_micro(v["c"][0]), "open_today_micro": to_micro(v["o"])},
++    return ({"pair_key": k, "ask_micro": to_price_micro(v["a"][0]), "bid_micro": to_price_micro(v["b"][0]),
++             "last_micro": to_price_micro(v["c"][0]), "open_today_micro": to_price_micro(v["o"])},
+             {"a": v["a"], "b": v["b"], "c": v["c"], "o": v["o"]})
+ 
+ 
+@@ -486,7 +552,7 @@
+     k = [x for x in res if x != "last"][0]
+     cs, vols = [], []
+     for c in res[k]:  # [time, o, h, l, c, vwap, volume, count]
+-        cs.append([int(c[0])] + [to_micro(c[i]) for i in (1, 2, 3, 4, 5)] + [int(c[7])])
++        cs.append([int(c[0])] + [to_price_micro(c[i]) for i in (1, 2, 3, 4, 5)] + [int(c[7])])
+         vols.append(c[6])
+     out = {"pair_key": k, "candles_t_open_high_low_close_vwap_micro_count": cs, "n": len(cs),
+            "last": int(res["last"])}
+@@ -504,7 +570,7 @@
+     B = f.extra["boundary"] * 1000
+     res = j["result"]
+     k = [x for x in res if x != "last"][0]
+-    tr = [(int((Decimal(str(t[2])) * 1000).to_integral_value(ROUND_HALF_EVEN)), to_micro(t[0])) for t in res[k]]
++    tr = [(int((Decimal(str(t[2])) * 1000).to_integral_value(ROUND_HALF_EVEN)), to_price_micro(t[0])) for t in res[k]]
+     tr.sort()
+     ws = B - 60000
+     prior = [p for t, p in tr if t <= ws]
+@@ -564,20 +630,20 @@
+ 
+ def p_okx_ticker(f, j):
+     d = _okx(j)
+-    out = {"inst_id": d["instId"], "last_micro": to_micro(d["last"]), "bid_micro": to_micro(d["bidPx"]),
+-           "ask_micro": to_micro(d["askPx"]), "bid_size_micro": to_micro(d["bidSz"]),
++    out = {"inst_id": d["instId"], "last_micro": to_price_micro(d["last"]), "bid_micro": to_price_micro(d["bidPx"]),
++           "ask_micro": to_price_micro(d["askPx"]), "bid_size_micro": to_micro(d["bidSz"]),
+            "ask_size_micro": to_micro(d["askSz"]), "exch_ts_ms": int(d["ts"])}
+     return out, {"last": d["last"], "bidPx": d["bidPx"], "askPx": d["askPx"]}
+ 
+ 
+ def p_okx_mark(f, j):
+     d = _okx(j)
+-    return {"inst_id": d["instId"], "mark_micro": to_micro(d["markPx"]), "exch_ts_ms": int(d["ts"])}, {"markPx": d["markPx"]}
++    return {"inst_id": d["instId"], "mark_micro": to_price_micro(d["markPx"]), "exch_ts_ms": int(d["ts"])}, {"markPx": d["markPx"]}
+ 
+ 
+ def p_okx_index(f, j):
+     d = _okx(j)
+-    return {"inst_id": d["instId"], "index_micro": to_micro(d["idxPx"]), "exch_ts_ms": int(d["ts"])}, {"idxPx": d["idxPx"]}
++    return {"inst_id": d["instId"], "index_micro": to_price_micro(d["idxPx"]), "exch_ts_ms": int(d["ts"])}, {"idxPx": d["idxPx"]}
+ 
+ 
+ def terms_of(e, m):
+@@ -633,7 +699,7 @@
+             out[k + "_micro"] = to_micro(m[k]); raw[k] = str(m[k])
+     for k in ("priceToBeat", "finalPrice"):  # exposed under eventMetadata
+         if md.get(k) is not None:
+-            out[{"priceToBeat": "price_to_beat_micro", "finalPrice": "final_price_micro"}[k]] = to_micro(md[k])
++            out[{"priceToBeat": "price_to_beat_micro", "finalPrice": "final_price_micro"}[k]] = to_price_micro(md[k])
+             raw[k] = str(md[k])
+     # derived resolution: ONLY when the market is closed AND prices are exactly 1/0.
+     res = None
+@@ -663,8 +729,8 @@
+ def p_crypto_price(f, j):
+     """polymarket.com/api/crypto/crypto-price (undocumented by Polymarket; observed live). Instantaneous-style
+     open/close. Flags rows whose implied Up/Down disagrees with the Gamma-resolved outcome."""
+-    op = to_micro(j["openPrice"]) if j.get("openPrice") is not None else None
+-    cl = to_micro(j["closePrice"]) if j.get("closePrice") is not None else None
++    op = to_price_micro(j["openPrice"]) if j.get("openPrice") is not None else None
++    cl = to_price_micro(j["closePrice"]) if j.get("closePrice") is not None else None
+     out = {"slug": f.extra["slug"], "open_micro": op, "close_micro": cl, "completed": bool(j.get("completed")),
+            "cached": j.get("cached"), "api_timestamp_ms": j.get("timestamp")}
+     raw = {k: str(j[k]) for k in ("openPrice", "closePrice") if j.get(k) is not None}
+@@ -680,8 +746,8 @@
+ 
+ 
+ def p_clob_book(f, j):
+-    bids = [(to_micro(x["price"]), x["size"]) for x in j.get("bids", [])]
+-    asks = [(to_micro(x["price"]), x["size"]) for x in j.get("asks", [])]
++    bids = [(to_price_micro(x["price"]), x["size"]) for x in j.get("bids", [])]
++    asks = [(to_price_micro(x["price"]), x["size"]) for x in j.get("asks", [])]
+     out = {"token_id": j.get("asset_id"), "outcome": f.extra.get("outcome"), "slug": f.extra.get("slug"),
+            "book_ts_ms": int(j["timestamp"]) if j.get("timestamp") else None,
+            "n_bids": len(bids), "n_asks": len(asks)}
+@@ -1468,6 +1534,7 @@
+         if ok:
+             try:
+                 parsed, raw_str = PARSERS[src](f, jloads(f.body))
++                sanity_check(src, f, parsed)  # hardening: future time / crossed book / [0,1] outcome price
+                 flags += parsed.pop("_flags", [])
+                 self.pre_hooks(f, parsed, raw_str, flags)
+             except Exception as e:
+--- a/verify.py
++++ b/verify.py
+@@ -23,7 +23,81 @@
+     return hashlib.sha256(canon({k: v for k, v in row.items() if k != "entry_hash"}).encode("ascii")).hexdigest()
+ 
+ 
+-def verify_dir(data):
++def type_problems(obj, path="row", under_micro=False):
++    """prior fix: integer-only evidence. Any float (incl. NaN/Infinity) anywhere is refused; every value under a key
++    ending in _micro must be a non-negative int (bool refused). Hash recomputation cannot hide these."""
++    out = []
++    if isinstance(obj, bool):
++        if under_micro:
++            out.append("ERR_INVALID_TYPE: %s is bool (integer base units required)" % path)
++    elif isinstance(obj, float):
++        out.append("ERR_INVALID_TYPE: %s is float %r (integer base units only)" % (path, obj))
++    elif isinstance(obj, int):
++        if under_micro and obj < 0:
++            out.append("ERR_OUT_OF_RANGE: %s is negative (%d)" % (path, obj))
++    elif isinstance(obj, dict):
++        for k, v in obj.items():
++            out += type_problems(v, "%s.%s" % (path, k), under_micro or str(k).endswith("_micro"))
++    elif isinstance(obj, list):
++        for i, v in enumerate(obj):
++            out += type_problems(v, "%s[%d]" % (path, i), under_micro)
++    elif under_micro and obj is not None:
++        out.append("ERR_INVALID_TYPE: %s is %s (integer base units required)" % (path, type(obj).__name__))
++    return out
++
++
++# hardening (2026-12-16)
++import time
++PROB_SOURCES = ("polymarket_gamma", "polymarket_gamma_refetch", "polymarket_clob_book")
++PROB_MAX_MICRO = 1_000_000
++PROB_KEYS = ("bestBid_micro", "bestAsk_micro", "lastTradePrice_micro", "best_bid_micro", "best_ask_micro", "mid_micro")
++FUTURE_SKEW_MS = 5 * 60 * 1000
++ANCHOR_NAME = "anchor.json"  # optional external anchor copy: {"rows": N, "head": <last entry_hash>}
++SPOT_PRICE_KEYS = ("price_micro", "bid_micro", "ask_micro", "last_micro", "mark_micro", "index_micro",
++                   "open_micro", "close_micro", "high_micro", "low_micro", "open_today_micro",
++                   "price_to_beat_micro", "final_price_micro")
++
++
++def _walk_ints(obj, path="row"):
++    if isinstance(obj, dict):
++        for k, v in obj.items():
++            yield from _walk_ints(v, "%s.%s" % (path, k))
++    elif isinstance(obj, list):
++        for i, v in enumerate(obj):
++            yield from _walk_ints(v, "%s[%d]" % (path, i))
++    else:
++        yield path, obj
++
++
++def semantic_problems(row, now_ms):
++    """Content checks the hash chain cannot see: zero/absurd spot prices, [0,1] outcome prices, crossed books,
++    future venue timestamps. Only healthy rows (error is null) are judged; error rows carry parsed={}."""
++    out = []
++    if not isinstance(row, dict) or row.get("error") is not None:
++        return out
++    src = row.get("source")
++    parsed = row.get("parsed")
++    if not isinstance(parsed, dict):
++        return out
++    for path, v in _walk_ints(parsed, "parsed"):
++        key = path.rsplit(".", 1)[-1].split("[")[0]
++        if type(v) is not int:
++            continue  # type problems are reported by type_problems
++        if src in PROB_SOURCES and (key in PROB_KEYS or "outcome_prices_micro" in path):
++            if v < 0 or v > PROB_MAX_MICRO:
++                out.append("ERR_OUT_OF_RANGE: %s=%d outside [0, 1]" % (path, v))
++        elif key in SPOT_PRICE_KEYS and v == 0:
++            out.append("ERR_OUT_OF_RANGE: %s is zero" % path)
++    for b, a in (("bid_micro", "ask_micro"), ("best_bid_micro", "best_ask_micro"), ("bestBid_micro", "bestAsk_micro")):
++        if type(parsed.get(b)) is int and type(parsed.get(a)) is int and parsed[b] > parsed[a]:
++            out.append("ERR_CROSSED_BOOK: %s %d > %s %d" % (b, parsed[b], a, parsed[a]))
++    vts = row.get("venue_ts_ms")
++    if type(vts) is int and vts > now_ms + FUTURE_SKEW_MS:
++        out.append("ERR_OUT_OF_RANGE: venue_ts_ms %d is in the future" % vts)
++    return out
++
++
++def verify_dir(data, expect_rows=None, expect_head=None):
+     problems, stats = [], {"rows": 0, "raw_checked": 0, "counts_true": 0, "counts_false": 0}
+     rows_path = os.path.join(data, "rows.jsonl")
+     raw_dir = os.path.join(data, "raw")
+@@ -36,23 +110,62 @@
+     if os.path.exists(rows_path + ".torn"):
+         problems.append("rows.jsonl.torn exists (a crash left a partial line; inspect it)")
+     prev, seq, seen = GENESIS, 0, set()
+-    for n, line in enumerate(blob.split(b"\n"), 1):
++    now_ms = int(time.time() * 1000)
++    last_mono = {}      # boot_id -> last mono_recv_ns
++    last_venue = {}     # (source, boot_id) -> last venue event ts
++    seen_seq = set()
++    head = GENESIS
++    parts = blob.split(b"\n")
++    for n, line in enumerate(parts, 1):
+         if not line:
++            if n < len(parts):  # prior fix: only the final empty piece after the last newline is allowed
++                problems.append("line %d: ERR_NONCANONICAL: blank line inside rows.jsonl" % n)
+             continue
+         try:
+             row = json.loads(line.decode("utf-8"))
+         except ValueError:
+             problems.append("line %d: not JSON" % n); continue
++        if not isinstance(row, dict):
++            problems.append("line %d: ERR_INVALID_TYPE: row is not a JSON object" % n); stats["rows"] += 1; continue
+         stats["rows"] += 1
+         if canon(row).encode("ascii") != line:
+             problems.append("line %d: not canonical sorted-key JSON" % n)
+-        if row.get("seq") != seq + 1:
++        if type(row.get("seq")) is not int:  # prior fix: 1.0 / True used to pass because 1.0 == 1 == True
++            problems.append("line %d: ERR_INVALID_TYPE: seq %r is not an int" % (n, row.get("seq")))
++        elif row.get("seq") != seq + 1:
+             problems.append("line %d: seq %r, expected %d" % (n, row.get("seq"), seq + 1))
++        for tp in type_problems(row)[:5]:
++            problems.append("line %d: %s" % (n, tp))
+         if row.get("prev_hash") != prev:
+             problems.append("line %d: prev_hash does not match previous entry_hash (chain broken)" % n)
+         if entry_hash_of(row) != row.get("entry_hash"):
+             problems.append("line %d: entry_hash mismatch (row altered)" % n)
+-        prev, seq = row.get("entry_hash"), row.get("seq", seq + 1)
++        for sp in semantic_problems(row, now_ms):
++            problems.append("line %d: %s" % (n, sp))
++        sq = row.get("seq")
++        if type(sq) is int:
++            if sq in seen_seq:
++                problems.append("line %d: ERR_DUPLICATE: seq %d already seen" % (n, sq))
++            seen_seq.add(sq)
++        eh = row.get("entry_hash")
++        if isinstance(eh, str) and eh in seen:
++            problems.append("line %d: ERR_DUPLICATE: entry_hash already seen" % n)
++        boot = row.get("boot_id")
++        mr = row.get("mono_recv_ns")
++        if type(mr) is int and isinstance(boot, str):
++            if boot in last_mono and mr < last_mono[boot]:
++                problems.append("line %d: ERR_NON_MONOTONIC: mono_recv_ns %d < previous %d" % (n, mr, last_mono[boot]))
++            last_mono[boot] = mr
++        vts = row.get("venue_ts_ms")
++        if row.get("venue_ts_kind") == "event" and type(vts) is int and row.get("error") is None:
++            k = (row.get("source"), boot)
++            if k in last_venue and vts < last_venue[k]:
++                problems.append("line %d: ERR_NON_MONOTONIC: venue event time %d < previous %d for %s" % (n, vts, last_venue[k], row.get("source")))
++            last_venue[k] = vts
++        if isinstance(eh, str):
++            head = eh
++        prev = row.get("entry_hash")
++        seq = row["seq"] if type(row.get("seq")) is int else seq + 1
+         seen.add(row.get("entry_hash"))
+         stats["counts_true" if row.get("counts_toward_findings") else "counts_false"] += 1
+         sha = row.get("body_sha256")
+@@ -74,6 +187,25 @@
+         ref = (row.get("parsed") or {}).get("refetch", {}).get("original_entry_hash") if isinstance(row.get("parsed"), dict) else None
+         if ref and ref not in seen:
+             problems.append("line %d: re-fetch row references an original row that is not earlier in the chain" % n)
++    if stats["rows"] == 0:  # prior fix: an empty chain is not evidence
++        problems.append("ERR_EMPTY_EVIDENCE: rows.jsonl has no rows (INSUFFICIENT_EVIDENCE, not OK)")
++    # optional anchor: detects tail truncation / full rewrite, which an unanchored chain cannot see
++    anchor_path = os.path.join(data, ANCHOR_NAME)
++    if os.path.exists(anchor_path):
++        try:
++            with open(anchor_path, "rb") as fh:
++                anc = json.loads(fh.read().decode("utf-8"))
++            if not isinstance(anc, dict) or type(anc.get("rows")) is not int or not isinstance(anc.get("head"), str):
++                problems.append("ERR_ANCHOR: anchor.json must be {rows:int, head:str}")
++            else:
++                expect_rows = anc["rows"] if expect_rows is None else expect_rows
++                expect_head = anc["head"] if expect_head is None else expect_head
++        except Exception as e:
++            problems.append("ERR_ANCHOR: anchor.json unreadable (%s)" % e)
++    if expect_rows is not None and stats["rows"] != expect_rows:
++        problems.append("ERR_ANCHOR_MISMATCH: %d rows, anchor says %d (truncation or insertion)" % (stats["rows"], expect_rows))
++    if expect_head is not None and head != expect_head:
++        problems.append("ERR_ANCHOR_MISMATCH: head %s != anchored head %s (rewrite or truncation)" % (head[:12], expect_head[:12]))
+     if os.path.isdir(raw_dir):
+         for fn in sorted(os.listdir(raw_dir)):
+             if not fn.endswith(".gz"):
+@@ -90,9 +222,23 @@
+ 
+ def main(argv=None):
+     argv = sys.argv[1:] if argv is None else argv
+-    if len(argv) != 1 or argv[0] in ("-h", "--help"):
++    expect_rows = expect_head = None
++    pos = []
++    i = 0
++    while i < len(argv):
++        a = argv[i]
++        if a == "--expect-rows" and i + 1 < len(argv):
++            try:
++                expect_rows = int(argv[i + 1])
++            except ValueError:
++                print("usage: --expect-rows N"); return 2
++            i += 2; continue
++        if a == "--expect-head" and i + 1 < len(argv):
++            expect_head = argv[i + 1]; i += 2; continue
++        pos.append(a); i += 1
++    if len(pos) != 1 or pos[0] in ("-h", "--help"):
+         print(__doc__); return 2
+-    problems, st = verify_dir(argv[0])
++    problems, st = verify_dir(pos[0], expect_rows, expect_head)
+     print("rows=%d raw_bodies_checked=%d counts_toward_findings(true/false)=%d/%d head_ok=%s" % (
+         st["rows"], st["raw_checked"], st["counts_true"], st["counts_false"], not problems))
+     for p in problems[:30]:
